@@ -1,11 +1,9 @@
 """
 Observability / Metrics Service.
 
-Tracks per-request and aggregate metrics in-memory:
-- Request count, latency percentiles
-- Token usage totals
-- Cache hit/miss ratio
-- PII masking events
+Tracks per-request and aggregate metrics in-memory with bounded memory:
+- Lifetime request count, token totals, cache hit/miss and PII rates
+- Bounded sliding window (``deque(maxlen=...)``) for latency percentiles
 - Security violation counts
 
 Designed to be extended with Prometheus or OpenTelemetry exporters.
@@ -15,13 +13,14 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from typing import Any, Deque, Dict
 
 logger = logging.getLogger(__name__)
 
 
-@dataclass
+@dataclass(slots=True)
 class _RequestRecord:
     """Single request telemetry record."""
 
@@ -36,17 +35,18 @@ class _RequestRecord:
 
 @dataclass
 class MetricsService:
-    """In-memory metrics aggregator.
+    """Bounded in-memory metrics aggregator with lifetime counters."""
 
-    Usage::
-
-        metrics = MetricsService()
-        metrics.record_request(latency_ms=120.5, tokens_used=350, ...)
-        summary = metrics.summary()
-    """
-
-    _records: List[_RequestRecord] = field(default_factory=list, init=False, repr=False)
+    max_records: int = field(default=10_000)
+    _records: Deque[_RequestRecord] = field(init=False, repr=False)
+    _total_requests: int = field(default=0, init=False)
+    _total_tokens: int = field(default=0, init=False)
+    _total_cache_hits: int = field(default=0, init=False)
+    _total_pii_events: int = field(default=0, init=False)
     _violations: int = field(default=0, init=False)
+
+    def __post_init__(self) -> None:
+        self._records = deque(maxlen=max(1, self.max_records))
 
     # ------------------------------------------------------------------
     # Recording
@@ -62,16 +62,7 @@ class MetricsService:
         security_status: str = "clean",
         user_id: str | None = None,
     ) -> None:
-        """Log metrics for a single completed request.
-
-        Args:
-            latency_ms: End-to-end latency in milliseconds.
-            tokens_used: Total tokens consumed by the LLM (0 for cache hits).
-            cached: Whether the response was served from cache.
-            pii_masked: Whether PII masking was applied.
-            security_status: ``"clean"`` or description of violation.
-            user_id: Optional user identifier.
-        """
+        """Log metrics for a single completed request."""
         record = _RequestRecord(
             timestamp=time.time(),
             latency_ms=latency_ms,
@@ -82,6 +73,13 @@ class MetricsService:
             user_id=user_id,
         )
         self._records.append(record)
+        self._total_requests += 1
+        self._total_tokens += tokens_used
+        if cached:
+            self._total_cache_hits += 1
+        if pii_masked:
+            self._total_pii_events += 1
+
         logger.debug(
             "Recorded metrics: latency=%.2fms tokens=%d cached=%s pii=%s",
             latency_ms,
@@ -99,12 +97,8 @@ class MetricsService:
     # ------------------------------------------------------------------
 
     def summary(self) -> Dict[str, Any]:
-        """Return an aggregate summary of all recorded metrics.
-
-        Returns:
-            Dictionary containing total counts, averages, and breakdowns.
-        """
-        total = len(self._records)
+        """Return an aggregate summary of lifetime counters and windowed latencies."""
+        total = self._total_requests
         if total == 0:
             return {
                 "total_requests": 0,
@@ -115,24 +109,22 @@ class MetricsService:
                 "security_violations": self._violations,
             }
 
-        total_tokens = sum(r.tokens_used for r in self._records)
-        avg_latency = sum(r.latency_ms for r in self._records) / total
-        cache_hits = sum(1 for r in self._records if r.cached)
-        pii_events = sum(1 for r in self._records if r.pii_masked)
-
+        window_len = len(self._records)
         latencies = sorted(r.latency_ms for r in self._records)
-        p50 = latencies[int(total * 0.50)] if total else 0.0
-        p95 = latencies[min(int(total * 0.95), total - 1)] if total else 0.0
-        p99 = latencies[min(int(total * 0.99), total - 1)] if total else 0.0
+        avg_latency = sum(latencies) / window_len if window_len else 0.0
+        p50 = latencies[int(window_len * 0.50)] if window_len else 0.0
+        p95 = latencies[min(int(window_len * 0.95), window_len - 1)] if window_len else 0.0
+        p99 = latencies[min(int(window_len * 0.99), window_len - 1)] if window_len else 0.0
 
         return {
             "total_requests": total,
-            "total_tokens": total_tokens,
+            "total_tokens": self._total_tokens,
             "avg_latency_ms": round(avg_latency, 2),
             "p50_latency_ms": round(p50, 2),
             "p95_latency_ms": round(p95, 2),
             "p99_latency_ms": round(p99, 2),
-            "cache_hit_rate": round(cache_hits / total, 4),
-            "pii_masking_rate": round(pii_events / total, 4),
+            "cache_hit_rate": round(self._total_cache_hits / total, 4),
+            "pii_masking_rate": round(self._total_pii_events / total, 4),
             "security_violations": self._violations,
+            "latency_window_size": window_len,
         }

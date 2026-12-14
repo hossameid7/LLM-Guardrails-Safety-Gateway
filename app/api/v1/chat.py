@@ -3,11 +3,12 @@ Chat endpoint – the core guardrails pipeline.
 
 Request flow::
 
-    Input → Injection Check → PII Masking → Semantic Cache Check
-          → LLM Call (if cache miss) → Output Unmasking
-          → Metrics Logging → Response
+    Input → Injection Check → PII Masking → Tenant Semantic Cache Check
+          → LLM Call (if cache miss) → Output Guardrail Redaction
+          → Output Unmasking → Metrics Logging → Response
 
-Each step is individually toggleable via feature flags in ``Settings``.
+Services are injected from ``app.state`` (initialized in ``lifespan``) via
+FastAPI ``Depends`` for clean lifecycle management and testability.
 """
 
 from __future__ import annotations
@@ -15,9 +16,9 @@ from __future__ import annotations
 import logging
 import time
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 
-from app.core.config import Settings, get_settings
+from app.core.config import Settings
 from app.core.security import (
     AuthenticatedClient,
     verify_api_key_configured,
@@ -35,21 +36,45 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1", tags=["chat"])
 
+
 # ---------------------------------------------------------------------------
-# Singleton service instances (created once, reused across requests)
+# FastAPI DI providers (backed by app.state initialized in lifespan)
 # ---------------------------------------------------------------------------
-_injection_detector = PromptInjectionDetector()
-_cache_service = SemanticCacheService()
-_metrics_service = MetricsService()
-_llm_service: LLMService | None = None
 
 
-def _get_llm_service(settings: Settings) -> LLMService:
-    """Lazily initialise the LLM service singleton."""
-    global _llm_service
-    if _llm_service is None:
-        _llm_service = LLMService.from_settings(settings)
-    return _llm_service
+def get_injection_detector(request: Request) -> PromptInjectionDetector:
+    detector = getattr(request.app.state, "injection_detector", None)
+    if detector is None:
+        detector = PromptInjectionDetector()
+        request.app.state.injection_detector = detector
+    return detector
+
+
+def get_cache_service(request: Request) -> SemanticCacheService:
+    cache = getattr(request.app.state, "cache_service", None)
+    if cache is None:
+        cache = SemanticCacheService()
+        request.app.state.cache_service = cache
+    return cache
+
+
+def get_metrics_service(request: Request) -> MetricsService:
+    metrics = getattr(request.app.state, "metrics_service", None)
+    if metrics is None:
+        metrics = MetricsService()
+        request.app.state.metrics_service = metrics
+    return metrics
+
+
+def get_llm_service(
+    request: Request,
+    settings: Settings = Depends(verify_api_key_configured),
+) -> LLMService:
+    llm = getattr(request.app.state, "llm_service", None)
+    if llm is None:
+        llm = LLMService.from_settings(settings)
+        request.app.state.llm_service = llm
+    return llm
 
 
 # ---------------------------------------------------------------------------
@@ -63,26 +88,22 @@ def _get_llm_service(settings: Settings) -> LLMService:
     summary="Send a prompt through the guardrails pipeline",
     description=(
         "Pipes the user prompt through injection detection, PII masking, "
-        "semantic caching, and the Groq LLM – then returns the response "
-        "with full observability metadata."
+        "tenant-isolated semantic caching, and the Groq LLM – then returns "
+        "the response with full observability metadata."
     ),
 )
 async def chat(
-    request: ChatRequest,
+    body: ChatRequest,
     settings: Settings = Depends(verify_api_key_configured),
     client: AuthenticatedClient = Depends(verify_client_api_key),
+    detector: PromptInjectionDetector = Depends(get_injection_detector),
+    cache_service: SemanticCacheService = Depends(get_cache_service),
+    metrics_service: MetricsService = Depends(get_metrics_service),
+    llm: LLMService = Depends(get_llm_service),
 ) -> ChatResponse:
-    """Execute the full guardrails pipeline for a single chat request.
-
-    Args:
-        request: Validated ``ChatRequest`` body.
-        settings: Injected application settings (also validates API key).
-
-    Returns:
-        ``ChatResponse`` with the LLM answer and pipeline telemetry.
-    """
+    """Execute the full guardrails pipeline for a single chat request."""
     t_start = time.perf_counter()
-    prompt = request.prompt
+    prompt = body.prompt
     pii_masked = False
     cached = False
     tokens_used = 0
@@ -90,15 +111,7 @@ async def chat(
     # ── Step 1: Prompt Injection Detection ────────────────────────
     if settings.ENABLE_PROMPT_INJECTION_DETECTION:
         logger.info("Running prompt-injection scan …")
-        is_safe, reason = _injection_detector.check(prompt)
-        if not is_safe:
-            _metrics_service.record_violation()
-            logger.warning(
-                "Prompt injection blocked for client=%s (reason=%s)",
-                client.client_id,
-                reason,
-            )
-            _injection_detector.scan(prompt)  # raises sanitized HTTPException(400)
+        detector.assert_safe(prompt)  # handled globally → records violation & returns 400
     security_status = "clean"
 
     # ── Step 2: PII Masking ───────────────────────────────────────
@@ -112,14 +125,14 @@ async def chat(
             )
 
     # ── Step 3: Semantic Cache Lookup (tenant-isolated, non-blocking) ──
-    temperature = request.temperature if request.temperature is not None else 0.1
+    temperature = body.temperature if body.temperature is not None else 0.1
     response_text: str = ""
     cached_embedding: list[float] | None = None
     # Skip semantic cache when PII was masked to prevent placeholder cross-contamination
     can_use_cache = settings.ENABLE_SEMANTIC_CACHE and not pii_masked
 
     if can_use_cache:
-        cache_result = await _cache_service.alookup(
+        cache_result = await cache_service.alookup(
             sanitized_prompt,
             tenant_id=client.client_id,
             model=settings.GROQ_MODEL,
@@ -134,7 +147,6 @@ async def chat(
 
     # ── Step 4: LLM Call (on cache miss) ──────────────────────────
     if not cached:
-        llm = _get_llm_service(settings)
         response_text, tokens_used = await llm.chat(
             prompt=sanitized_prompt,
             temperature=temperature,
@@ -142,7 +154,7 @@ async def chat(
 
         # Store in cache for future hits (reusing computed embedding)
         if can_use_cache:
-            await _cache_service.astore(
+            await cache_service.astore(
                 sanitized_prompt,
                 response_text,
                 tokens_used,
@@ -165,9 +177,9 @@ async def chat(
     # ── Step 6: Metrics Logging ───────────────────────────────────
     latency_ms = round((time.perf_counter() - t_start) * 1000, 2)
     effective_user_id = (
-        f"{client.client_id}:{request.user_id}" if request.user_id else client.client_id
+        f"{client.client_id}:{body.user_id}" if body.user_id else client.client_id
     )
-    _metrics_service.record_request(
+    metrics_service.record_request(
         latency_ms=latency_ms,
         tokens_used=tokens_used,
         cached=cached,
@@ -195,7 +207,7 @@ async def chat(
 
 
 # ---------------------------------------------------------------------------
-# GET /api/v1/metrics  (bonus observability endpoint)
+# GET /api/v1/metrics  (observability endpoint)
 # ---------------------------------------------------------------------------
 
 
@@ -206,9 +218,11 @@ async def chat(
 )
 async def metrics(
     _client: AuthenticatedClient = Depends(verify_metrics_api_key),
+    metrics_service: MetricsService = Depends(get_metrics_service),
+    cache_service: SemanticCacheService = Depends(get_cache_service),
 ):
     """Return aggregated metrics for the guardrails pipeline."""
     return {
-        "pipeline_metrics": _metrics_service.summary(),
-        "cache_stats": _cache_service.stats,
+        "pipeline_metrics": metrics_service.summary(),
+        "cache_stats": cache_service.stats,
     }

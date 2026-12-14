@@ -11,9 +11,9 @@ import logging
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.v1.chat import router as chat_router
@@ -23,6 +23,9 @@ from app.core.middleware import (
     RequestBodySizeLimitMiddleware,
     SecurityHeadersMiddleware,
 )
+from app.guardrails.prompt_injection import PromptInjectionDetector, PromptInjectionError
+from app.services.cache_service import SemanticCacheService
+from app.services.metrics_service import MetricsService
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -42,12 +45,22 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Application lifespan context manager.
 
-    Logs configuration on startup and performs cleanup on shutdown.
+    Initializes shared services on ``app.state`` and logs configuration on startup.
     """
     settings = get_settings()
+    app.state.injection_detector = PromptInjectionDetector()
+    app.state.cache_service = SemanticCacheService(
+        similarity_threshold=settings.CACHE_SIMILARITY_THRESHOLD,
+        ttl_seconds=settings.CACHE_TTL_SECONDS,
+        max_entries=settings.CACHE_MAX_ENTRIES,
+    )
+    app.state.metrics_service = MetricsService()
+    app.state.llm_service = None
+
     logger.info("=" * 60)
     logger.info("  🛡️  %s  starting up", settings.PROJECT_NAME)
     logger.info("  Model          : %s", settings.GROQ_MODEL)
+    logger.info("  Client Auth    : %s", "ON" if settings.REQUIRE_AUTH else "OFF")
     logger.info("  PII Masking    : %s", "ON" if settings.ENABLE_PII_MASKING else "OFF")
     logger.info(
         "  Injection Scan : %s",
@@ -104,6 +117,46 @@ app.add_middleware(
     RequestBodySizeLimitMiddleware,
     max_bytes=settings.MAX_REQUEST_BODY_BYTES,
 )
+
+# ---------------------------------------------------------------------------
+# Unified Exception Handlers
+# ---------------------------------------------------------------------------
+@app.exception_handler(PromptInjectionError)
+async def prompt_injection_exception_handler(
+    request: Request, exc: PromptInjectionError
+) -> JSONResponse:
+    metrics_svc: MetricsService | None = getattr(
+        request.app.state, "metrics_service", None
+    )
+    if metrics_svc is not None:
+        metrics_svc.record_violation()
+    logger.warning("Prompt injection blocked (internal reason=%s)", exc.reason)
+    return JSONResponse(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        content={
+            "error": {
+                "code": "prompt_injection_detected",
+                "message": "Your request was blocked because it violated security guardrails.",
+            }
+        },
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(
+    request: Request, exc: Exception
+) -> JSONResponse:
+    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={
+            "error": {
+                "code": "internal_server_error",
+                "message": "An unexpected error occurred while processing your request.",
+            }
+        },
+    )
+
 
 # ---------------------------------------------------------------------------
 # Routers

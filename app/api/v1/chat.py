@@ -18,7 +18,12 @@ import time
 from fastapi import APIRouter, Depends
 
 from app.core.config import Settings, get_settings
-from app.core.security import verify_api_key_configured
+from app.core.security import (
+    AuthenticatedClient,
+    verify_api_key_configured,
+    verify_client_api_key,
+    verify_metrics_api_key,
+)
 from app.guardrails.pii_masker import PIIMasker
 from app.guardrails.prompt_injection import PromptInjectionDetector
 from app.models.schemas import ChatRequest, ChatResponse
@@ -65,6 +70,7 @@ def _get_llm_service(settings: Settings) -> LLMService:
 async def chat(
     request: ChatRequest,
     settings: Settings = Depends(verify_api_key_configured),
+    client: AuthenticatedClient = Depends(verify_client_api_key),
 ) -> ChatResponse:
     """Execute the full guardrails pipeline for a single chat request.
 
@@ -125,13 +131,16 @@ async def chat(
 
     # ── Step 6: Metrics Logging ───────────────────────────────────
     latency_ms = round((time.perf_counter() - t_start) * 1000, 2)
+    effective_user_id = (
+        f"{client.client_id}:{request.user_id}" if request.user_id else client.client_id
+    )
     _metrics_service.record_request(
         latency_ms=latency_ms,
         tokens_used=tokens_used,
         cached=cached,
         pii_masked=pii_masked,
         security_status=security_status,
-        user_id=request.user_id,
+        user_id=effective_user_id,
     )
 
     logger.info(
@@ -162,7 +171,9 @@ async def chat(
     summary="Retrieve aggregated pipeline metrics",
     tags=["observability"],
 )
-async def metrics():
+async def metrics(
+    _client: AuthenticatedClient = Depends(verify_metrics_api_key),
+):
     """Return aggregated metrics for the guardrails pipeline."""
     return {
         "pipeline_metrics": _metrics_service.summary(),

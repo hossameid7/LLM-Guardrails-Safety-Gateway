@@ -46,6 +46,21 @@ class Settings(BaseSettings):
     ENABLE_PROMPT_INJECTION_DETECTION: bool = True
     ENABLE_SEMANTIC_CACHE: bool = True
 
+    # --- Client Authentication ---
+    REQUIRE_AUTH: bool = True
+    GATEWAY_API_KEYS: str = ""  # comma-separated valid client keys
+    METRICS_API_KEY: str = ""   # optional dedicated key for /api/v1/metrics
+
+    def get_gateway_api_keys(self) -> tuple[str, ...]:
+        """Return parsed, non-empty client API keys."""
+        return tuple(k.strip() for k in self.GATEWAY_API_KEYS.split(",") if k.strip())
+
+    def get_metrics_api_keys(self) -> tuple[str, ...]:
+        """Return valid keys for metrics access (dedicated or gateway keys)."""
+        if self.METRICS_API_KEY.strip():
+            return tuple(k.strip() for k in self.METRICS_API_KEY.split(",") if k.strip())
+        return self.get_gateway_api_keys()
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

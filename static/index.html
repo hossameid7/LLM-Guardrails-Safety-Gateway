@@ -318,6 +318,8 @@
 
     <!-- Input Card -->
     <div class="card">
+        <label class="input-label" for="apiKeyInput">Gateway API Key (X-API-Key)</label>
+        <input id="apiKeyInput" type="password" placeholder="Enter your GATEWAY_API_KEYS token (leave blank if REQUIRE_AUTH=false)" style="width:100%;padding:10px 14px;margin-bottom:16px;background:var(--bg-input);border:1.5px solid var(--border-color);border-radius:10px;color:var(--text-primary);font-family:'JetBrains Mono',monospace;font-size:13px;outline:none;">
         <label class="input-label" for="promptInput">Enter Prompt</label>
         <textarea id="promptInput" placeholder="Type your prompt here... e.g., My email is john@example.com, what is Python?"></textarea>
         <div class="btn-row">
@@ -372,9 +374,14 @@
         card.classList.add("show");
 
         try {
+            const headers = { "Content-Type": "application/json" };
+            const apiKey = document.getElementById("apiKeyInput").value.trim();
+            if (apiKey) {
+                headers["X-API-Key"] = apiKey;
+            }
             const res = await fetch(API, {
                 method: "POST",
-                headers: { "Content-Type": "application/json" },
+                headers,
                 body: JSON.stringify({ prompt, temperature: 0.1 })
             });
             const data = await res.json();

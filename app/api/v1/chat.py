@@ -152,7 +152,13 @@ async def chat(
                 embedding=cached_embedding,
             )
 
-    # ── Step 5: Output Unmasking ──────────────────────────────────
+    # ── Step 5: Output Guardrail & Unmasking ──────────────────────
+    if settings.ENABLE_PII_MASKING:
+        response_text, outbound_redacted = PIIMasker.redact_outbound(response_text)
+        if outbound_redacted:
+            logger.warning(
+                "Outbound guardrail redacted unexpected PII/secret from LLM response"
+            )
     if pii_masked:
         response_text = masker.unmask(response_text)
 

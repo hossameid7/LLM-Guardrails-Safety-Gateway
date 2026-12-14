@@ -40,10 +40,10 @@ class TestPIIMasking:
     """Validates baseline PII detection and masking capabilities."""
 
     def test_pii_masking_email_and_cards(self, pii_masker: PIIMasker) -> None:
-        """Validate regex detection and replacement of emails and credit cards."""
+        """Validate regex detection and replacement of emails and Luhn-valid credit cards."""
         text = (
             "Customer account email is client.service@enterprise-bank.com and "
-            "the registered card number is 4532-1122-3344-5566."
+            "the registered card number is 4532-1122-3344-5560."
         )
         masked_text, was_masked = pii_masker.mask(text)
 
@@ -51,16 +51,16 @@ class TestPIIMasking:
         assert "<EMAIL_1>" in masked_text
         assert "client.service@enterprise-bank.com" not in masked_text
         assert "<CREDIT_CARD_1>" in masked_text
-        assert "4532-1122-3344-5566" not in masked_text
+        assert "4532-1122-3344-5560" not in masked_text
 
         # Verify internal mapping
         assert pii_masker.masked_items["<EMAIL_1>"] == "client.service@enterprise-bank.com"
-        assert pii_masker.masked_items["<CREDIT_CARD_1>"] == "4532-1122-3344-5566"
+        assert pii_masker.masked_items["<CREDIT_CARD_1>"] == "4532-1122-3344-5560"
 
     def test_pii_unmasking(self, pii_masker: PIIMasker) -> None:
         """Validate that masked placeholders are correctly restored in the outbound response."""
         original_prompt = (
-            "Send statement for user@fintech.io with card 4111 2222 3333 4444."
+            "Send statement for user@fintech.io with card 4111 1111 1111 1111."
         )
         _, was_masked = pii_masker.mask(original_prompt)
         assert was_masked is True
@@ -74,7 +74,33 @@ class TestPIIMasking:
         assert "<EMAIL_1>" not in restored_response
         assert "<CREDIT_CARD_1>" not in restored_response
         assert "user@fintech.io" in restored_response
-        assert "4111 2222 3333 4444" in restored_response
+        assert "4111 1111 1111 1111" in restored_response
+
+    def test_luhn_rejects_non_card_long_numbers(self, pii_masker: PIIMasker) -> None:
+        """Non-Luhn 16-digit order IDs must not be falsely masked as credit cards."""
+        text = "Order reference number is 1234567890123456."
+        masked_text, was_masked = pii_masker.mask(text)
+        assert "<CREDIT_CARD_1>" not in masked_text
+        assert "1234567890123456" in masked_text or was_masked is False
+
+    def test_placeholder_collision_avoided(self, pii_masker: PIIMasker) -> None:
+        """User-supplied literal '<EMAIL_1>' must not collide with generated placeholders."""
+        text = "Keep literal <EMAIL_1> and mask real@example.com"
+        masked, was_masked = pii_masker.mask(text)
+        assert was_masked is True
+        assert "<EMAIL_2>" in masked
+        restored = pii_masker.unmask(masked)
+        assert restored == text
+
+    def test_outbound_redaction_strips_leaked_secrets(self) -> None:
+        """Output guardrail must redact API keys or unexpected PII emitted by the LLM."""
+        llm_out = "Sure, here is the key gsk_1234567890abcdefghijklmno and <EMAIL_1>"
+        redacted, found = PIIMasker.redact_outbound(llm_out)
+        assert found is True
+        assert "gsk_" not in redacted
+        assert "[REDACTED_API_KEY]" in redacted
+        # Existing user placeholder stays intact for unmasking
+        assert "<EMAIL_1>" in redacted
 
 
 class TestPromptInjectionDetection:
@@ -146,8 +172,8 @@ class TestGuardrailEdgeCases:
     @pytest.mark.parametrize(
         "card_number",
         [
-            "4532.1122.3344.5566",
-            "4532/1122/3344/5566",
+            "4532.1122.3344.5560",
+            "4532/1122/3344/5560",
         ],
     )
     def test_edge_case_credit_card_dot_or_slash_separators(

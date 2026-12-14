@@ -51,6 +51,11 @@ class Settings(BaseSettings):
     GATEWAY_API_KEYS: str = ""  # comma-separated valid client keys
     METRICS_API_KEY: str = ""   # optional dedicated key for /api/v1/metrics
 
+    # --- Rate Limiting & Request Limits ---
+    RATE_LIMIT_REQUESTS: int = 60
+    RATE_LIMIT_WINDOW_SECONDS: int = 60
+    MAX_REQUEST_BODY_BYTES: int = 65_536  # 64 KiB
+
     def get_gateway_api_keys(self) -> tuple[str, ...]:
         """Return parsed, non-empty client API keys."""
         return tuple(k.strip() for k in self.GATEWAY_API_KEYS.split(",") if k.strip())

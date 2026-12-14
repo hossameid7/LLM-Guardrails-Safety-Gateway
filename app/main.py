@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api.v1.chat import router as chat_router
 from app.core.config import get_settings
+from app.core.middleware import RateLimitMiddleware, RequestBodySizeLimitMiddleware
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -84,6 +85,15 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+)
+app.add_middleware(
+    RateLimitMiddleware,
+    max_requests=settings.RATE_LIMIT_REQUESTS,
+    window_seconds=settings.RATE_LIMIT_WINDOW_SECONDS,
+)
+app.add_middleware(
+    RequestBodySizeLimitMiddleware,
+    max_bytes=settings.MAX_REQUEST_BODY_BYTES,
 )
 
 # ---------------------------------------------------------------------------

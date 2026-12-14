@@ -90,7 +90,15 @@ async def chat(
     # ── Step 1: Prompt Injection Detection ────────────────────────
     if settings.ENABLE_PROMPT_INJECTION_DETECTION:
         logger.info("Running prompt-injection scan …")
-        _injection_detector.scan(prompt)  # raises HTTPException(400) if bad
+        is_safe, reason = _injection_detector.check(prompt)
+        if not is_safe:
+            _metrics_service.record_violation()
+            logger.warning(
+                "Prompt injection blocked for client=%s (reason=%s)",
+                client.client_id,
+                reason,
+            )
+            _injection_detector.scan(prompt)  # raises sanitized HTTPException(400)
     security_status = "clean"
 
     # ── Step 2: PII Masking ───────────────────────────────────────

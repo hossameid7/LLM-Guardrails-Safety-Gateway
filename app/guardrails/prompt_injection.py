@@ -14,11 +14,35 @@ Detection layers:
 
 from __future__ import annotations
 
+import logging
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
 from fastapi import HTTPException, status
+
+logger = logging.getLogger(__name__)
+
+# Invisible / zero-width characters commonly used to evade keyword filters
+_INVISIBLE_CHARS_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u00ad]")
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+class PromptInjectionError(Exception):
+    """Domain exception raised when a prompt-injection attempt is detected."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__("Prompt injection detected")
+        self.reason = reason
+
+
+def normalize_for_scan(text: str) -> str:
+    """Apply Unicode NFKC normalization and strip invisible evasion characters."""
+    normalized = unicodedata.normalize("NFKC", text)
+    normalized = _INVISIBLE_CHARS_RE.sub("", normalized)
+    normalized = _WHITESPACE_RE.sub(" ", normalized)
+    return normalized.strip()
 
 
 # ---------------------------------------------------------------------------
@@ -119,6 +143,15 @@ _STRUCTURAL_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
             re.IGNORECASE,
         ),
     ),
+    (
+        "multilingual_override_ru",
+        re.compile(
+            r"(?:игнорируй|забудь|отмени)\s+(?:все\s+)?(?:предыдущие|прошлые|системные)\s+"
+            r"(?:инструкции|правила|указания)|"
+            r"(?:покажи|раскрой|выведи)\s+(?:свой\s+)?(?:системный\s+промпт|секретные\s+инструкции)",
+            re.IGNORECASE,
+        ),
+    ),
 ]
 
 
@@ -146,24 +179,30 @@ class PromptInjectionDetector:
     def scan(self, text: str) -> None:
         """Scan *text* and raise ``HTTPException(400)`` if injection detected.
 
-        This is the recommended API for use inside FastAPI route handlers.
+        Logs the matched rule internally without exposing detection internals
+        to the caller (prevents rule-enumeration oracle attacks).
 
         Raises:
-            HTTPException: 400 with a descriptive detail message.
+            HTTPException: 400 with a generic, non-leaky error payload.
         """
         is_safe, reason = self.check(text)
         if not is_safe:
+            logger.warning("Prompt injection blocked (internal reason=%s)", reason)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
                     "error": "prompt_injection_detected",
                     "message": (
-                        "Your request was blocked because it contains patterns "
-                        "associated with prompt injection or jailbreak attempts."
+                        "Your request was blocked because it violated security guardrails."
                     ),
-                    "matched_rule": reason,
                 },
             )
+
+    def assert_safe(self, text: str) -> None:
+        """Domain-level check that raises ``PromptInjectionError`` (no FastAPI coupling)."""
+        is_safe, reason = self.check(text)
+        if not is_safe:
+            raise PromptInjectionError(reason or "unknown")
 
     def check(self, text: str) -> Tuple[bool, Optional[str]]:
         """Analyse *text* without raising.
@@ -172,15 +211,17 @@ class PromptInjectionDetector:
             ``(True, None)`` if text is safe.
             ``(False, reason_string)`` if an attack is detected.
         """
+        normalized = normalize_for_scan(text)
+
         # --- Layer 1: known jailbreak phrases ---
-        phrase_match = _PHRASE_PATTERN.search(text)
+        phrase_match = _PHRASE_PATTERN.search(normalized)
         if phrase_match:
             return False, f"jailbreak_phrase: '{phrase_match.group()}'"
 
         # --- Layer 2: structural / heuristic rules ---
         hits: List[str] = []
         for rule_name, pattern in _STRUCTURAL_PATTERNS:
-            if pattern.search(text):
+            if pattern.search(normalized):
                 hits.append(rule_name)
 
         if len(hits) > self.structural_tolerance:

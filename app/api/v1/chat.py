@@ -111,27 +111,46 @@ async def chat(
                 "PII masked: %d item(s) replaced", len(masker.masked_items),
             )
 
-    # ── Step 3: Semantic Cache Lookup ─────────────────────────────
+    # ── Step 3: Semantic Cache Lookup (tenant-isolated, non-blocking) ──
+    temperature = request.temperature if request.temperature is not None else 0.1
     response_text: str = ""
-    if settings.ENABLE_SEMANTIC_CACHE:
-        cache_result = _cache_service.lookup(sanitized_prompt)
-        if cache_result is not None:
-            response_text, _, tokens_used = cache_result
+    cached_embedding: list[float] | None = None
+    # Skip semantic cache when PII was masked to prevent placeholder cross-contamination
+    can_use_cache = settings.ENABLE_SEMANTIC_CACHE and not pii_masked
+
+    if can_use_cache:
+        cache_result = await _cache_service.alookup(
+            sanitized_prompt,
+            tenant_id=client.client_id,
+            model=settings.GROQ_MODEL,
+            temperature=temperature,
+        )
+        cached_embedding = cache_result.embedding
+        if cache_result.hit:
+            response_text = cache_result.response
+            tokens_used = cache_result.tokens_used
             cached = True
             logger.info("Serving response from semantic cache")
 
     # ── Step 4: LLM Call (on cache miss) ──────────────────────────
     if not cached:
         llm = _get_llm_service(settings)
-        temperature = request.temperature if request.temperature is not None else 0.1
         response_text, tokens_used = await llm.chat(
             prompt=sanitized_prompt,
             temperature=temperature,
         )
 
-        # Store in cache for future hits
-        if settings.ENABLE_SEMANTIC_CACHE:
-            _cache_service.store(sanitized_prompt, response_text, tokens_used)
+        # Store in cache for future hits (reusing computed embedding)
+        if can_use_cache:
+            await _cache_service.astore(
+                sanitized_prompt,
+                response_text,
+                tokens_used,
+                tenant_id=client.client_id,
+                model=settings.GROQ_MODEL,
+                temperature=temperature,
+                embedding=cached_embedding,
+            )
 
     # ── Step 5: Output Unmasking ──────────────────────────────────
     if pii_masked:

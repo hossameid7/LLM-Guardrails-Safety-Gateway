@@ -46,6 +46,11 @@ class Settings(BaseSettings):
     ENABLE_PROMPT_INJECTION_DETECTION: bool = True
     ENABLE_SEMANTIC_CACHE: bool = True
 
+    # --- Semantic Cache ---
+    CACHE_SIMILARITY_THRESHOLD: float = 0.92
+    CACHE_TTL_SECONDS: int = 3600
+    CACHE_MAX_ENTRIES: int = 1000
+
     # --- Client Authentication ---
     REQUIRE_AUTH: bool = True
     GATEWAY_API_KEYS: str = ""  # comma-separated valid client keys

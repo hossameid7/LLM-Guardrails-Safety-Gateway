@@ -31,3 +31,13 @@ chroma_data/
 
 # Model cache
 .cache/
+
+# Agent skills & local tooling
+.agents/
+
+# Test & linter caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/

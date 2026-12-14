@@ -6,24 +6,11 @@ pydantic-settings==2.7.1
 
 # LLM Integration
 langchain-openai==0.3.0
-langchain-core>=0.3.29,<0.4.0
+langchain-core==0.3.29
 
 # Semantic Cache (ChromaDB)
 chromadb==0.5.23
 sentence-transformers==3.3.1
 
-# Guardrails
-regex==2024.11.6
-
-# HTTP
+# HTTP Client (used by OpenAI/LangChain & FastAPI TestClient)
 httpx==0.28.1
-aiohttp==3.11.11
-
-# Observability & Logging
-structlog==24.4.0
-
-# Environment
-python-dotenv==1.0.1
-
-# CORS
-starlette==0.41.3

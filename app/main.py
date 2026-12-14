@@ -18,7 +18,11 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api.v1.chat import router as chat_router
 from app.core.config import get_settings
-from app.core.middleware import RateLimitMiddleware, RequestBodySizeLimitMiddleware
+from app.core.middleware import (
+    RateLimitMiddleware,
+    RequestBodySizeLimitMiddleware,
+    SecurityHeadersMiddleware,
+)
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -72,20 +76,25 @@ app = FastAPI(
     ),
     version="1.0.0",
     lifespan=lifespan,
-    docs_url="/docs",
-    redoc_url="/redoc",
+    docs_url="/docs" if settings.ENABLE_DOCS else None,
+    redoc_url="/redoc" if settings.ENABLE_DOCS else None,
 )
 
 # ---------------------------------------------------------------------------
-# CORS – allow the frontend playground to connect
+# Security & CORS Middleware
 # ---------------------------------------------------------------------------
+_cors_origins = settings.get_cors_origins()
+# Never allow credentials with wildcard origin
+_cors_credentials = settings.CORS_ALLOW_CREDENTIALS and "*" not in _cors_origins
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # tighten in production
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_cors_origins,
+    allow_credentials=_cors_credentials,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-API-Key", "X-Request-ID"],
 )
+app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(
     RateLimitMiddleware,
     max_requests=settings.RATE_LIMIT_REQUESTS,

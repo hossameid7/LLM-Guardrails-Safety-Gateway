@@ -56,6 +56,15 @@ class Settings(BaseSettings):
     RATE_LIMIT_WINDOW_SECONDS: int = 60
     MAX_REQUEST_BODY_BYTES: int = 65_536  # 64 KiB
 
+    # --- CORS & Docs ---
+    CORS_ALLOWED_ORIGINS: str = "http://localhost:8000,http://127.0.0.1:8000"
+    CORS_ALLOW_CREDENTIALS: bool = False
+    ENABLE_DOCS: bool = True
+
+    def get_cors_origins(self) -> list[str]:
+        """Return parsed list of allowed CORS origins."""
+        return [o.strip() for o in self.CORS_ALLOWED_ORIGINS.split(",") if o.strip()]
+
     def get_gateway_api_keys(self) -> tuple[str, ...]:
         """Return parsed, non-empty client API keys."""
         return tuple(k.strip() for k in self.GATEWAY_API_KEYS.split(",") if k.strip())

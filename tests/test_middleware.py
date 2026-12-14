@@ -5,11 +5,16 @@ from __future__ import annotations
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.core.middleware import RateLimitMiddleware, RequestBodySizeLimitMiddleware
+from app.core.middleware import (
+    RateLimitMiddleware,
+    RequestBodySizeLimitMiddleware,
+    SecurityHeadersMiddleware,
+)
 
 
 def _build_test_app(max_requests: int = 2, max_bytes: int = 128) -> FastAPI:
     app = FastAPI()
+    app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(
         RateLimitMiddleware,
         max_requests=max_requests,
@@ -63,3 +68,13 @@ def test_body_size_limit_rejects_oversized_payload() -> None:
     resp = client.post("/api/v1/echo", json={"data": "x" * 200})
     assert resp.status_code == 413
     assert resp.json()["error"]["code"] == "payload_too_large"
+
+
+def test_security_headers_attached() -> None:
+    client = TestClient(_build_test_app(max_requests=10))
+    resp = client.get("/health")
+    assert resp.status_code == 200
+    assert resp.headers["X-Content-Type-Options"] == "nosniff"
+    assert resp.headers["X-Frame-Options"] == "DENY"
+    assert resp.headers["Referrer-Policy"] == "no-referrer"
+    assert "frame-ancestors 'none'" in resp.headers["Content-Security-Policy"]

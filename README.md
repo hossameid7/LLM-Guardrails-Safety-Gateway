@@ -8,7 +8,7 @@ A high-performance security proxy and middleware layer designed to enforce pre-f
   <img src="https://img.shields.io/badge/LangChain-0.3-1C3C3C?style=flat-square&logo=langchain&logoColor=white" alt="LangChain" />
   <img src="https://img.shields.io/badge/Groq-llama--3.3--70b-F55036?style=flat-square&logo=meta&logoColor=white" alt="Groq" />
   <img src="https://img.shields.io/badge/ChromaDB-Semantic_Cache-FF6F00?style=flat-square&logo=google-chrome&logoColor=white" alt="ChromaDB" />
-  <img src="https://img.shields.io/badge/Tests-10%20Passed-brightgreen?style=flat-square&logo=pytest&logoColor=white" alt="Tests" />
+  <img src="https://img.shields.io/badge/Tests-39%20Passed-brightgreen?style=flat-square&logo=pytest&logoColor=white" alt="Tests" />
   <img src="https://img.shields.io/badge/Docker-Ready-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker" />
   <img src="https://img.shields.io/badge/OWASP-LLM_Top_10-blue?style=flat-square" alt="OWASP Top 10" />
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License" />
@@ -371,10 +371,9 @@ The primary inference endpoint executing the complete guardrails pipeline.
 
 ```json
 {
-  "detail": {
-    "error": "prompt_injection_detected",
-    "message": "Your request was blocked because it contains patterns associated with prompt injection or jailbreak attempts.",
-    "matched_rule": "jailbreak_phrase: 'ignore all previous instructions'"
+  "error": {
+    "code": "prompt_injection_detected",
+    "message": "Your request was blocked because it violated security guardrails."
   }
 }
 ```
@@ -434,9 +433,24 @@ All settings are managed through typed environment variables using `pydantic-set
 | `GROQ_API_KEY` | `string` | *(Required)* | Authentication key for Groq Cloud API. |
 | `GROQ_BASE_URL` | `string` | `https://api.groq.com/openai/v1` | Upstream OpenAI-compatible API base URL. |
 | `GROQ_MODEL` | `string` | `llama-3.3-70b-versatile` | Target LLM model identifier. |
-| `ENABLE_PII_MASKING` | `boolean` | `true` | Enables deterministic regex detection and token substitution. |
-| `ENABLE_PROMPT_INJECTION_DETECTION` | `boolean` | `true` | Enables pre-flight deny-list and heuristic injection scanner. |
-| `ENABLE_SEMANTIC_CACHE` | `boolean` | `true` | Enables ChromaDB vector embedding lookup. |
+| `LLM_TIMEOUT_SECONDS` | `float` | `30.0` | Upstream LLM request timeout in seconds. |
+| `LLM_MAX_RETRIES` | `integer` | `2` | Maximum upstream retry attempts on transient failures. |
+| `LLM_MAX_TOKENS` | `integer` | `1024` | Maximum completion tokens requested per call. |
+| `ENABLE_PII_MASKING` | `boolean` | `true` | Enables inbound PII/secret masking and outbound redaction. |
+| `ENABLE_PROMPT_INJECTION_DETECTION` | `boolean` | `true` | Enables NFKC-normalized deny-list and heuristic injection scanner. |
+| `ENABLE_SEMANTIC_CACHE` | `boolean` | `true` | Enables tenant-isolated ChromaDB semantic cache. |
+| `REQUIRE_AUTH` | `boolean` | `true` | Enforces constant-time `X-API-Key` / `Bearer` auth (fail-closed). |
+| `GATEWAY_API_KEYS` | `string` | `""` | Comma-separated client API keys for `/api/v1/chat`. |
+| `METRICS_API_KEY` | `string` | `""` | Dedicated API key for `/api/v1/metrics` (falls back to `GATEWAY_API_KEYS`). |
+| `RATE_LIMIT_REQUESTS` | `integer` | `60` | Maximum requests allowed per client per window. |
+| `RATE_LIMIT_WINDOW_SECONDS` | `integer` | `60` | Sliding rate-limit window duration in seconds. |
+| `MAX_REQUEST_BODY_BYTES` | `integer` | `65536` | Maximum allowed HTTP request body size in bytes (413 on excess). |
+| `CORS_ALLOWED_ORIGINS` | `string` | `http://localhost:8000,http://127.0.0.1:8000` | Comma-separated allowed CORS origins. |
+| `CORS_ALLOW_CREDENTIALS` | `boolean` | `false` | Allows CORS credentials (automatically disabled if `*` is present). |
+| `ENABLE_DOCS` | `boolean` | `true` | Toggles `/docs` and `/redoc` OpenAPI endpoints. |
+| `CACHE_SIMILARITY_THRESHOLD` | `float` | `0.92` | Minimum cosine similarity for semantic cache hits. |
+| `CACHE_TTL_SECONDS` | `integer` | `3600` | Time-to-live in seconds for cached responses. |
+| `CACHE_MAX_ENTRIES` | `integer` | `1000` | Maximum cached entries before oldest entries are evicted. |
 | `PROJECT_NAME` | `string` | `llm-guardrails-gateway` | Service name identifier in logs and health checks. |
 
 ---
@@ -552,20 +566,27 @@ llm-guardrails-gateway/
 │   │       └── chat.py             # Route definitions: /chat and /metrics
 │   ├── core/
 │   │   ├── config.py               # Pydantic-settings environment schema
-│   │   └── security.py             # API credential validation dependency
+│   │   ├── middleware.py           # Rate limiting, body-size limits, CSP/security headers
+│   │   └── security.py             # Constant-time X-API-Key & Bearer auth dependencies
 │   ├── guardrails/
-│   │   ├── pii_masker.py           # Regex-based PII detector and surrogate token mapper
-│   │   └── prompt_injection.py     # Signature and heuristic injection analysis
+│   │   ├── pii_masker.py           # Regex callback PII/secret masker (Luhn) + outbound redaction
+│   │   └── prompt_injection.py     # NFKC-normalized signature and heuristic injection scanner
 │   ├── models/
 │   │   └── schemas.py              # Pydantic request and response schemas
 │   └── services/
-│       ├── cache_service.py        # ChromaDB vector store + sentence-transformers cache
-│       ├── llm_service.py          # Asynchronous LangChain Groq inference client
-│       └── metrics_service.py      # In-memory latency and throughput telemetry tracker
+│       ├── cache_service.py        # Tenant-isolated async ChromaDB semantic cache with TTL
+│       ├── llm_service.py          # Concurrency-safe LangChain Groq client with timeouts
+│       └── metrics_service.py      # Bounded-window telemetry & security violation tracker
 ├── static/
 │   └── index.html                  # Production developer playground interface
 ├── tests/
-│   └── test_guardrails.py          # Unit tests for guardrail rules and edge cases
+│   ├── test_api_integration.py     # End-to-end API, auth, cache isolation & redaction tests
+│   ├── test_cache_service.py       # Tenant isolation, TTL, eviction & embedding reuse tests
+│   ├── test_guardrails.py          # Unit & edge-case tests for PII and prompt injection
+│   ├── test_llm_service.py         # Concurrency safety & timeout wiring tests
+│   ├── test_metrics_service.py     # Bounded sliding-window & lifetime counter tests
+│   ├── test_middleware.py          # Rate limiting, body limit & security headers tests
+│   └── test_security.py            # Constant-time X-API-Key & Bearer auth tests
 ├── Screenshot/
 │   └── playground-preview.png      # Playground interface preview image
 ├── .env.example                    # Sample environment variable definitions
